@@ -1,6 +1,6 @@
 # ChangeLog
 
-Unreleased
+Version 1.2.0
 
 - Fixed shutdown races by joining the stream and light-control threads and posting UI callbacks through a shared alive flag.
 - Accepted bare printer IP addresses and hostnames by expanding them to the default HTTP MJPEG stream URL.
