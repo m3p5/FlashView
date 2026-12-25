@@ -7,7 +7,7 @@ A lightweight, cross-platform desktop application to view the MJPEG camera strea
 ## Features
 
 - Live MJPEG video display with aspect-ratio-preserving scaling
-- Configurable IP address and path
+- Connect by printer IP address, hostname, or full stream URL
 - Real-time FPS counter
 - One-click PNG snapshot (saved to user data directory)
 - Light toggle button
@@ -47,13 +47,15 @@ FlashView/
 
 ## Dependencies
 
-| Library       | Version | Purpose                        |
-|---------------|---------|--------------------------------|
-| wxWidgets     | 3.2+    | Cross-platform GUI             |
-| libavformat   | 5.x/6.x | RTSP container / demuxer       |
-| libavcodec    | 5.x/6.x | H.264 / MJPEG decoder          |
-| libavutil     | 5.x/6.x | FFmpeg utilities               |
-| libswscale    | 5.x/6.x | Pixel format conversion → RGB  |
+| Library       | Version     | Purpose                        |
+|---------------|-------------|--------------------------------|
+| wxWidgets     | 3.2 / 3.4   | Cross-platform GUI             |
+| libavformat   | 6.x–9.x     | HTTP MJPEG container / demuxer |
+| libavcodec    | 6.x–9.x     | MJPEG decoder                  |
+| libavutil     | 6.x–9.x     | FFmpeg utilities               |
+| libswscale    | 6.x–9.x     | Pixel format conversion → RGB  |
+
+FFmpeg 6, 7, 8, and 9 are supported. wxWidgets 3.2 and 3.4 are supported.
 
 ---
 
@@ -99,7 +101,7 @@ cmake --build build -j$(sysctl -n hw.logicalcpu)
 # Run
 open build/FlashView.app
 # or
-./build/FlashView
+./build/FlashView.app/Contents/MacOS/FlashView
 ```
 
 ---
@@ -141,9 +143,9 @@ open build/FlashView.app
 
 1. Find your Adventurer 3D Printer's IP address in its **touchscreen Settings → Network** menu.
 2. Launch **FlashView**.
-3. Enter the printer IP (default port `8080`, path `/?action=stream`).
+3. Enter the printer IP or hostname. FlashView expands a bare address to `http://<host>:8080/?action=stream`. You can also paste a full stream URL.
 4. Click **Connect**.
-5. Click **Snapshot** at any time to save a PNG frame.
+5. Click **Snapshot** after the first live frame arrives to save a PNG.
 6. Click **Disconnect** to stop streaming.
 
 ### Default Adventurer 3D Printer Camera URL
@@ -151,6 +153,8 @@ open build/FlashView.app
 ```text
 http://<printer-ip>:8080/?action=stream
 ```
+
+A bare IP such as `192.168.1.50` is accepted and expanded to that URL automatically.
 
 ---
 
@@ -164,7 +168,7 @@ Snapshots are saved to:
 | macOS    | `~/Documents/FlashPrint/`          |
 | Windows  | `%HOMEPATH%\Documents\FlashPrint\` |
 
-Filename format: `snapshot_YYYYMMDD_HHMMSS.png`
+Filename format: `snapshot_YYYYMMDD_HHMMSS_mmm.png`
 
 ---
 
