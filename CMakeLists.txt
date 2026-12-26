@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Flash4Viewer VERSION 1.1.2 LANGUAGES CXX)
+project(FlashView VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,14 +7,13 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ── wxWidgets ────────────────────────────────────────────────────────────────
 find_package(wxWidgets REQUIRED COMPONENTS core base)
-include(${wxWidgets_USE_FILE})
 
 # ── FFmpeg (libav*) ──────────────────────────────────────────────────────────
 # On Windows, pkg-config returns bare library names without full paths, which
 # breaks the MSVC linker. Use find_path/find_library instead so CMake always
 # resolves absolute paths (works with vcpkg via CMAKE_PREFIX_PATH).
-# On Linux/macOS, pkg-config is reliable and preferred.
-set(FLASHVIEW_FFMPEG_AVAILABLE OFF)
+# On Linux/macOS, pkg-config imported targets carry include dirs, library dirs,
+# and compile/link flags.
 if(WIN32)
     find_path(FFMPEG_INCLUDE_DIR libavformat/avformat.h)
     find_library(AVFORMAT_LIB avformat)
@@ -32,7 +31,6 @@ if(WIN32)
 
     set(FFMPEG_INCLUDE_DIRS ${FFMPEG_INCLUDE_DIR})
     set(FFMPEG_LIBRARIES ${AVFORMAT_LIB} ${AVCODEC_LIB} ${AVUTIL_LIB} ${SWSCALE_LIB})
-    set(FLASHVIEW_FFMPEG_AVAILABLE ON)
 else()
     # Linux / macOS: pkg-config gives correct full paths.
     # Clear any previously cached FFmpeg values so a reconfigure picks up the
@@ -44,16 +42,11 @@ else()
     endforeach()
 
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(FFMPEG REQUIRED
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
         libavformat
         libavcodec
         libavutil
         libswscale)
-    if(FFMPEG_FOUND)
-        list(REMOVE_DUPLICATES FFMPEG_INCLUDE_DIRS)
-        list(REMOVE_DUPLICATES FFMPEG_LIBRARY_DIRS)
-        set(FLASHVIEW_FFMPEG_AVAILABLE ON)
-    endif()
 endif()
 
 # ── Source files ─────────────────────────────────────────────────────────────
@@ -72,8 +65,8 @@ if(WIN32)
 elseif(APPLE)
     set(MACOSX_BUNDLE_BUNDLE_NAME "FlashView")
     set(MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION})
-    set(MACOSX_BUNDLE_ICON_FILE FlashView.png)
-    set(APP_ICON resources/FlashView.png)
+    set(MACOSX_BUNDLE_ICON_FILE FlashView.icns)
+    set(APP_ICON resources/FlashView.icns)
     set_source_files_properties(${APP_ICON} PROPERTIES
         MACOSX_PACKAGE_LOCATION Resources)
     add_executable(FlashView MACOSX_BUNDLE ${SOURCES} ${HEADERS} ${APP_ICON})
@@ -81,26 +74,30 @@ else()
     add_executable(FlashView ${SOURCES} ${HEADERS})
 endif()
 
-target_include_directories(FlashView PRIVATE
-    include
-    ${FFMPEG_INCLUDE_DIRS})
+target_include_directories(FlashView PRIVATE include)
 
-if(FLASHVIEW_FFMPEG_AVAILABLE)
-    target_compile_definitions(FlashView PRIVATE HAVE_FFMPEG=1)
+target_compile_definitions(FlashView PRIVATE
+    FLASHVIEW_VERSION="${PROJECT_VERSION}")
+
+if(TARGET wxWidgets::wxWidgets)
+    target_link_libraries(FlashView PRIVATE wxWidgets::wxWidgets)
 else()
-    target_compile_definitions(FlashView PRIVATE HAVE_FFMPEG=0)
-endif()
-
-target_link_libraries(FlashView PRIVATE
-    ${wxWidgets_LIBRARIES}
-    ${FFMPEG_LIBRARIES})
-
-if(NOT WIN32 AND FFMPEG_CFLAGS_OTHER)
-    target_compile_options(FlashView PRIVATE ${FFMPEG_CFLAGS_OTHER})
+    include(${wxWidgets_USE_FILE})
+    target_include_directories(FlashView PRIVATE ${wxWidgets_INCLUDE_DIRS})
+    target_link_libraries(FlashView PRIVATE ${wxWidgets_LIBRARIES})
 endif()
 
 if(WIN32)
-    target_link_libraries(FlashView PRIVATE ws2_32)
+    target_include_directories(FlashView PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(FlashView PRIVATE ${FFMPEG_LIBRARIES} ws2_32)
+else()
+    target_link_libraries(FlashView PRIVATE PkgConfig::FFMPEG)
+endif()
+
+if(MSVC)
+    target_compile_options(FlashView PRIVATE /W4)
+else()
+    target_compile_options(FlashView PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # ── Install ──────────────────────────────────────────────────────────────────

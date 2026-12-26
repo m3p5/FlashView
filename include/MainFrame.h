@@ -1,11 +1,13 @@
 #pragma once
 #include <wx/wx.h>
 #include <wx/timer.h>
-#include <wx/config.h>
 #include <atomic>
-#include <thread>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
-#include <vector>
+#include <string>
+#include <thread>
 
 // Forward declaration
 struct AVFormatContext;
@@ -50,6 +52,10 @@ private:
     void SaveSettings();
     void UpdateStatus(const wxString& msg, bool error = false);
     void SetConnectedState(bool connected);
+    void UpdateSnapshotEnabled();
+    void ClearPendingFrame();
+    void PostToUi(std::function<void(MainFrame&)> fn);
+    void JoinLightThread();
 
     // Event handlers
     void OnConnect(wxCommandEvent& evt);
@@ -61,8 +67,8 @@ private:
     void OnAbout(wxCommandEvent& evt);
     void OnExit(wxCommandEvent& evt);
 
-    // RTSP thread
-    void StreamThread();
+    // Stream thread
+    void StreamThread(uint64_t generation);
     void StopStream();
 
     // UI widgets
@@ -78,8 +84,13 @@ private:
 
     // Stream state
     std::thread       m_streamThread;
+    std::thread       m_lightThread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_hasNewFrame{false};
+    std::atomic<bool> m_hasSessionFrame{false};
+    std::atomic<uint64_t> m_streamGeneration{0};
+    std::shared_ptr<std::atomic<bool>> m_alive{
+        std::make_shared<std::atomic<bool>>(true)};
     std::mutex        m_frameMutex;
     wxImage           m_pendingFrame;
     std::string       m_streamUrl;  // set by main thread before launching stream thread

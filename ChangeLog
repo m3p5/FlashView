@@ -1,6 +1,19 @@
 # ChangeLog
 
+Version 1.2.0
+
+- Fixed shutdown races by joining the stream and light-control threads and posting UI callbacks through a shared alive flag.
+- Accepted bare printer IP addresses and hostnames by expanding them to the default HTTP MJPEG stream URL.
+- Cleared pending snapshot frames on disconnect and enabled Snapshot only after a frame from the current session arrives.
+- Checked FFmpeg allocation and conversion return values in the decode path.
+- Validated light-control socket send/recv results and printer responses, and resolved printer hosts with getaddrinfo.
+- Initialized Winsock on Windows and used SOCKET/INVALID_SOCKET for printer control connections.
+- Replaced the RTSP stimeout option with HTTP/IO timeouts for the MJPEG camera stream.
+- Made snapshot filenames unique within the same second and checked snapshot directory creation.
+- Wired the macOS bundle icon to resources/FlashView.icns, renamed the CMake project to FlashView, and generated APP_VERSION from the CMake project version.
+
 Version 1.1.2
+
 
 - Fixed FFmpeg header and library detection during CMake builds on macOS/Homebrew, enabling successful compilation of the application.
 

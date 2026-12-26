@@ -1,64 +1,161 @@
 #include "MainFrame.h"
 
 #include "App.h"
-#include <iostream>
 
 #include <wx/aboutdlg.h>
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
 #include <wx/datetime.h>
-#include <wx/graphics.h>
 #include <wx/dcbuffer.h>
 #include <wx/config.h>
 
-#include <chrono>
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
 
-static const wxString APP_VERSION = "1.1.2";
-
-// Detect presence of FFmpeg headers; if not available provide minimal stubs.
-// CMake can also define HAVE_FFMPEG=1/0 explicitly for the target.
-#if !defined(HAVE_FFMPEG)
-#  if defined(__has_include)
-#    if __has_include(<libavformat/avformat.h>) && __has_include(<libavcodec/avcodec.h>) \
-        && __has_include(<libavutil/imgutils.h>) && __has_include(<libswscale/swscale.h>)
-#      define HAVE_FFMPEG 1
-#    else
-#      define HAVE_FFMPEG 0
-#    endif
-#  else
-#    define HAVE_FFMPEG 0
-#  endif
+#ifndef FLASHVIEW_VERSION
+#  define FLASHVIEW_VERSION "0.0.0"
 #endif
 
-#if HAVE_FFMPEG
+static const wxString APP_VERSION = wxString::FromUTF8(FLASHVIEW_VERSION);
+
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 }
-#else
-// Minimal stubs so the file can compile without FFmpeg headers.
-// These are intentionally lightweight; full functionality requires FFmpeg.
-typedef struct AVFormatContext AVFormatContext;
-typedef struct AVCodecContext AVCodecContext;
-typedef struct SwsContext SwsContext;
-static inline int av_image_get_buffer_size(int a, int b, int c, int d) { (void)a; (void)b; (void)c; (void)d; return 0; }
-#endif
 
 #ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+using socket_t = SOCKET;
+static constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 #else
 #  include <sys/socket.h>
+#  include <sys/types.h>
+#  include <netdb.h>
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
 #  include <unistd.h>
+using socket_t = int;
+static constexpr socket_t kInvalidSocket = -1;
 #endif
 
 static int ffmpegInterruptCb(void* opaque) {
     // Return 1 to abort any blocking FFmpeg call when m_running is false
     return static_cast<std::atomic<bool>*>(opaque)->load() ? 0 : 1;
+}
+
+static void CloseSocket(socket_t sock) {
+    if (sock == kInvalidSocket) return;
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+}
+
+static bool SetSocketTimeouts(socket_t sock, int timeoutSec) {
+#ifdef _WIN32
+    DWORD timeoutMs = static_cast<DWORD>(timeoutSec) * 1000;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs)) != 0)
+        return false;
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
+                   reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs)) != 0)
+        return false;
+#else
+    struct timeval tv{};
+    tv.tv_sec = timeoutSec;
+    tv.tv_usec = 0;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0)
+        return false;
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
+        return false;
+#endif
+    return true;
+}
+
+static bool SendAll(socket_t sock, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+#ifdef _WIN32
+        int n = send(sock, data + sent, static_cast<int>(len - sent), 0);
+        if (n == SOCKET_ERROR || n == 0) return false;
+#else
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
+        ssize_t n = send(sock, data + sent, len - sent, flags);
+        if (n <= 0) return false;
+#endif
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool RecvUntilOk(socket_t sock, std::string& response) {
+    response.clear();
+    char buf[512];
+    while (response.size() < 4096) {
+#ifdef _WIN32
+        int n = recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n == SOCKET_ERROR || n == 0) return false;
+#else
+        ssize_t n = recv(sock, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+#endif
+        response.append(buf, static_cast<size_t>(n));
+        if (response.find("ok") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+static bool ResponseIndicatesSuccess(const std::string& response) {
+    if (response.find("ok") == std::string::npos)
+        return false;
+    if (response.find("Failed") != std::string::npos)
+        return false;
+    if (response.find("Error") != std::string::npos)
+        return false;
+    return true;
+}
+
+// Expand a bare IP/hostname into the default Adventurer camera stream URL.
+// Full URLs that already contain a scheme are preserved as entered.
+static wxString NormalizeStreamUrl(wxString input) {
+    input.Trim(true).Trim(false);
+    if (input.IsEmpty() || input.Contains("://"))
+        return input;
+
+    wxString hostPort = input;
+    wxString path;
+    const int slash = hostPort.Find('/');
+    if (slash != wxNOT_FOUND) {
+        path = hostPort.Mid(slash);
+        hostPort = hostPort.Left(slash);
+    }
+
+    // Bracketed IPv6 literals already contain colons; only add the default
+    // camera port when the host token has no port separator.
+    const bool hasPort = hostPort.StartsWith("[")
+        ? hostPort.Contains("]:")
+        : hostPort.Contains(":");
+    if (!hasPort)
+        hostPort += ":8080";
+
+    if (path.IsEmpty())
+        path = "/?action=stream";
+
+    return "http://" + hostPort + path;
 }
 
 // ─────────────────────────────────────────────
@@ -172,7 +269,9 @@ MainFrame::MainFrame()
 }
 
 MainFrame::~MainFrame() {
+    m_alive->store(false);
     StopStream();
+    JoinLightThread();
 }
 
 void MainFrame::BuildUI() {
@@ -287,8 +386,33 @@ void MainFrame::UpdateStatus(const wxString& msg, bool error) {
 void MainFrame::SetConnectedState(bool connected) {
     m_connectBtn->Enable(!connected);
     m_disconnectBtn->Enable(connected);
-    m_snapshotBtn->Enable(connected);
     m_urlCtrl->Enable(!connected);
+    UpdateSnapshotEnabled();
+}
+
+void MainFrame::UpdateSnapshotEnabled() {
+    m_snapshotBtn->Enable(m_disconnectBtn->IsEnabled() && m_hasSessionFrame.load());
+}
+
+void MainFrame::ClearPendingFrame() {
+    std::lock_guard<std::mutex> lock(m_frameMutex);
+    m_pendingFrame = wxImage();
+    m_hasNewFrame = false;
+    m_hasSessionFrame = false;
+}
+
+void MainFrame::PostToUi(std::function<void(MainFrame&)> fn) {
+    auto alive = m_alive;
+    wxGetApp().CallAfter([this, alive, fn]() {
+        if (!alive->load())
+            return;
+        fn(*this);
+    });
+}
+
+void MainFrame::JoinLightThread() {
+    if (m_lightThread.joinable())
+        m_lightThread.join();
 }
 
 // ─────────────────────────────────────────────
@@ -300,11 +424,15 @@ void MainFrame::OnConnect(wxCommandEvent&) {
     if (m_streamThread.joinable())
         m_streamThread.join();
 
-    wxString url = m_urlCtrl->GetValue().Trim();
+    wxString url = NormalizeStreamUrl(m_urlCtrl->GetValue());
     if (url.IsEmpty()) {
-        UpdateStatus("Please enter a stream URL.", true);
+        UpdateStatus("Please enter a printer IP or stream URL.", true);
         return;
     }
+    m_urlCtrl->SetValue(url);
+
+    ClearPendingFrame();
+    m_videoPanel->Clear();
 
     UpdateStatus(wxString::Format("Connecting to %s ...", url));
     SetConnectedState(true);
@@ -317,12 +445,15 @@ void MainFrame::OnConnect(wxCommandEvent&) {
     SaveSettings();
     m_streamUrl = url.ToStdString();
 
-    m_streamThread = std::thread(&MainFrame::StreamThread, this);
+    const uint64_t generation = ++m_streamGeneration;
+    m_streamThread = std::thread(&MainFrame::StreamThread, this, generation);
     m_frameTimer.Start(30); // ~33 fps UI poll
 }
 
 void MainFrame::OnDisconnect(wxCommandEvent&) {
+    ++m_streamGeneration;
     StopStream();
+    ClearPendingFrame();
     m_videoPanel->Clear();
     SetConnectedState(false);
     m_fpsLabel->SetLabel("");
@@ -333,7 +464,7 @@ void MainFrame::OnSnapshot(wxCommandEvent&) {
     wxImage snapshot;
     {
         std::lock_guard<std::mutex> lock(m_frameMutex);
-        if (!m_pendingFrame.IsOk()) {
+        if (!m_hasSessionFrame.load() || !m_pendingFrame.IsOk()) {
             UpdateStatus("No frame available for snapshot.", true);
             return;
         }
@@ -349,12 +480,21 @@ void MainFrame::OnSnapshot(wxCommandEvent&) {
         docsDir = linuxDocs;
 #endif
     wxString dir = docsDir + wxFileName::GetPathSeparator() + "FlashPrint";
-    wxFileName::Mkdir(dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL);
+    if (!wxDirExists(dir) &&
+        !wxFileName::Mkdir(dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL)) {
+        UpdateStatus("Failed to create snapshot directory.", true);
+        return;
+    }
 
-    wxDateTime now = wxDateTime::Now();
-    wxString filename = wxString::Format("snapshot_%s.png",
-        now.Format("%Y%m%d_%H%M%S"));
+    wxDateTime now = wxDateTime::UNow();
+    wxString stem = wxString::Format("snapshot_%s_%03d",
+        now.Format("%Y%m%d_%H%M%S"), now.GetMillisecond());
+    wxString filename = stem + ".png";
     wxString fullPath = wxFileName(dir, filename).GetFullPath();
+    for (int suffix = 1; wxFileExists(fullPath); ++suffix) {
+        filename = wxString::Format("%s_%d.png", stem, suffix);
+        fullPath = wxFileName(dir, filename).GetFullPath();
+    }
 
     if (snapshot.SaveFile(fullPath, wxBITMAP_TYPE_PNG)) {
         UpdateStatus(wxString::Format("Snapshot saved: %s", fullPath));
@@ -372,6 +512,13 @@ static std::string ExtractHost(const std::string& url) {
     if (schemeEnd != std::string::npos) s = s.substr(schemeEnd + 3);
     auto slash = s.find('/');
     if (slash != std::string::npos) s = s.substr(0, slash);
+
+    if (!s.empty() && s.front() == '[') {
+        auto close = s.find(']');
+        if (close != std::string::npos)
+            return s.substr(1, close - 1);
+    }
+
     auto colon = s.find(':');
     if (colon != std::string::npos) s = s.substr(0, colon);
     return s;
@@ -379,61 +526,80 @@ static std::string ExtractHost(const std::string& url) {
 
 // Returns empty string on success, error description on failure.
 static std::string SendLightCommand(const std::string& host, bool on) {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return "socket() failed";
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
 
-    struct timeval tv{5, 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port   = htons(8899);
-    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
-#ifdef _WIN32
-        closesocket(sock);
-#else
-        close(sock);
-#endif
-        return "Invalid IP: " + host;
+    addrinfo* result = nullptr;
+    int gai = getaddrinfo(host.c_str(), "8899", &hints, &result);
+    if (gai != 0 || !result) {
+        return "Cannot resolve host: " + host;
     }
 
-    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-#ifdef _WIN32
-        closesocket(sock);
-#else
-        close(sock);
+    socket_t sock = kInvalidSocket;
+    for (addrinfo* rp = result; rp != nullptr; rp = rp->ai_next) {
+        sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sock == kInvalidSocket)
+            continue;
+
+#ifdef __APPLE__
+        int nosigpipe = 1;
+        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
 #endif
+
+        if (!SetSocketTimeouts(sock, 5)) {
+            CloseSocket(sock);
+            sock = kInvalidSocket;
+            continue;
+        }
+
+        if (connect(sock, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0)
+            break;
+
+        CloseSocket(sock);
+        sock = kInvalidSocket;
+    }
+    freeaddrinfo(result);
+
+    if (sock == kInvalidSocket)
         return "Cannot connect to " + host + ":8899";
-    }
 
-    // Send each command then read the printer's acknowledgement before proceeding.
-    // Sending all commands in one write causes the printer to ignore later ones.
-    char buf[512];
-    auto exchange = [&](const char* cmd) {
-        send(sock, cmd, strlen(cmd), 0);
-        memset(buf, 0, sizeof(buf));
-        recv(sock, buf, sizeof(buf) - 1, 0);
+    auto exchange = [&](const char* cmd, std::string& response) -> std::string {
+        if (!SendAll(sock, cmd, std::strlen(cmd)))
+            return std::string("Failed to send command to ") + host;
+        if (!RecvUntilOk(sock, response))
+            return std::string("No response from ") + host;
+        if (!ResponseIndicatesSuccess(response))
+            return std::string("Printer rejected command: ") + response;
+        return "";
     };
 
-    exchange("~M601 S1\r\n");
-    exchange(on ? "~M146 r255 g255 b255 F0\r\n" : "~M146 r0 g0 b0 F0\r\n");
-    exchange("~M602\r\n");
+    std::string response;
+    std::string err = exchange("~M601 S1\r\n", response);
+    if (err.empty())
+        err = exchange(on ? "~M146 r255 g255 b255 F0\r\n" : "~M146 r0 g0 b0 F0\r\n",
+                       response);
+    if (err.empty())
+        err = exchange("~M602\r\n", response);
+    else {
+        // Best-effort control release if a later command failed after M601.
+        std::string ignored;
+        exchange("~M602\r\n", ignored);
+    }
 
-#ifdef _WIN32
-    closesocket(sock);
-#else
-    close(sock);
-#endif
-    return "";
+    CloseSocket(sock);
+    return err;
 }
 
 void MainFrame::OnLight(wxCommandEvent&) {
     std::string host = ExtractHost(m_urlCtrl->GetValue().ToStdString());
     if (host.empty()) {
-        UpdateStatus("Cannot determine printer IP from URL.", true);
+        UpdateStatus("Cannot determine printer host from URL.", true);
         return;
     }
+
+    JoinLightThread();
 
     m_lightOn = !m_lightOn;
     bool on = m_lightOn;
@@ -443,21 +609,22 @@ void MainFrame::OnLight(wxCommandEvent&) {
     m_lightBtn->Enable(false);
     UpdateStatus(wxString::Format("Turning light %s ...", on ? "on" : "off"));
 
-    std::thread([this, host, on]() {
+    m_lightThread = std::thread([this, host, on]() {
         std::string err = SendLightCommand(host, on);
-        wxGetApp().CallAfter([this, on, err]() {
-            m_lightBtn->Enable(true);
+        PostToUi([on, err](MainFrame& self) {
+            self.m_lightBtn->Enable(true);
             if (err.empty()) {
-                UpdateStatus(wxString::Format("Light %s.", on ? "on" : "off"));
+                self.UpdateStatus(wxString::Format("Light %s.", on ? "on" : "off"));
             } else {
                 // Revert optimistic toggle
-                m_lightOn = !on;
-                m_lightBtn->SetBackgroundColour(m_lightOn ? wxColour(200, 160, 30) : wxColour(60, 60, 60));
-                m_lightBtn->Refresh();
-                UpdateStatus(wxString::Format("Light error: %s", err), true);
+                self.m_lightOn = !on;
+                self.m_lightBtn->SetBackgroundColour(
+                    self.m_lightOn ? wxColour(200, 160, 30) : wxColour(60, 60, 60));
+                self.m_lightBtn->Refresh();
+                self.UpdateStatus(wxString::Format("Light error: %s", err), true);
             }
         });
-    }).detach();
+    });
 }
 
 void MainFrame::OnFrameTimer(wxTimerEvent&) {
@@ -465,6 +632,7 @@ void MainFrame::OnFrameTimer(wxTimerEvent&) {
     if (!m_running && m_streamThread.joinable()) {
         m_streamThread.join();
         m_frameTimer.Stop();
+        ClearPendingFrame();
         SetConnectedState(false);
         m_fpsLabel->SetLabel("");
         return;
@@ -480,6 +648,8 @@ void MainFrame::OnFrameTimer(wxTimerEvent&) {
 
     if (frame.IsOk()) {
         m_videoPanel->SetFrame(frame);
+        m_hasSessionFrame = true;
+        UpdateSnapshotEnabled();
 
         // FPS counter
         m_frameCount++;
@@ -523,7 +693,7 @@ void MainFrame::OnAbout(wxCommandEvent&)
     info.SetVersion(APP_VERSION);
     info.SetDescription(
         "Camera viewer for Flashforge 3D printers.\n\n"
-        "Enter the printer's IP address and stream\n"
+        "Enter the printer's IP address or stream\n"
         "URL and click Connect.\n"
         "Snapshots are saved to:\n"
         "        ~/Documents/FlashPrint/");
@@ -536,7 +706,9 @@ void MainFrame::OnAbout(wxCommandEvent&)
 //  Close
 // ─────────────────────────────────────────────
 void MainFrame::OnClose(wxCloseEvent& evt) {
+    m_alive->store(false);
     StopStream();
+    JoinLightThread();
     SaveSettings();
     evt.Skip();
 }
@@ -554,21 +726,37 @@ void MainFrame::StopStream() {
 // ─────────────────────────────────────────────
 //  StreamThread  (runs on a background thread)
 // ─────────────────────────────────────────────
-void MainFrame::StreamThread() {
+void MainFrame::StreamThread(uint64_t generation) {
     const std::string urlStr = m_streamUrl; // written by main thread before start
+
+    auto fail = [this, generation](const wxString& msg) {
+        m_running = false;
+        PostToUi([generation, msg](MainFrame& self) {
+            if (self.m_streamGeneration.load() != generation)
+                return;
+            self.UpdateStatus(msg, true);
+            self.SetConnectedState(false);
+        });
+    };
 
     // ── Open input ───────────────────────────────
     // Allocate context first so we can install an interrupt callback that lets
     // StopStream() unblock any hanging av_read_frame / avformat_open_input call.
     AVFormatContext* fmtCtx = avformat_alloc_context();
+    if (!fmtCtx) {
+        fail("Could not allocate FFmpeg format context.");
+        return;
+    }
     fmtCtx->interrupt_callback.callback = ffmpegInterruptCb;
     fmtCtx->interrupt_callback.opaque   = &m_running;
 
     AVDictionary* opts = nullptr;
-    av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    av_dict_set(&opts, "stimeout",       "5000000", 0); // 5 s connect timeout
-    av_dict_set(&opts, "analyzeduration","500000",  0);
-    av_dict_set(&opts, "probesize",      "500000",  0);
+    // HTTP/MJPEG IO timeouts are in microseconds. rw_timeout is the generic
+    // FFmpeg option; timeout is the HTTP protocol socket timeout.
+    av_dict_set(&opts, "rw_timeout",      "5000000", 0);
+    av_dict_set(&opts, "timeout",         "5000000", 0);
+    av_dict_set(&opts, "analyzeduration", "500000",  0);
+    av_dict_set(&opts, "probesize",       "500000",  0);
 
     int ret = avformat_open_input(&fmtCtx, urlStr.c_str(), nullptr, &opts);
     av_dict_free(&opts);
@@ -579,22 +767,13 @@ void MainFrame::StreamThread() {
 #ifndef NDEBUG
         std::cerr << "[FlashView] Failed to open stream: " << errbuf << std::endl;
 #endif
-        wxString msg = wxString::Format("Failed to open stream: %s", errbuf);
-        wxGetApp().CallAfter([this, msg]() {
-            UpdateStatus(msg, true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail(wxString::Format("Failed to open stream: %s", errbuf));
         return;
     }
 
     if (avformat_find_stream_info(fmtCtx, nullptr) < 0) {
         avformat_close_input(&fmtCtx);
-        wxGetApp().CallAfter([this]() {
-            UpdateStatus("Could not find stream info.", true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail("Could not find stream info.");
         return;
     }
 
@@ -609,11 +788,7 @@ void MainFrame::StreamThread() {
 
     if (videoStreamIdx < 0) {
         avformat_close_input(&fmtCtx);
-        wxGetApp().CallAfter([this]() {
-            UpdateStatus("No video stream found in RTSP feed.", true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail("No video stream found in camera feed.");
         return;
     }
 
@@ -622,33 +797,21 @@ void MainFrame::StreamThread() {
     const AVCodec*     codec = avcodec_find_decoder(par->codec_id);
     if (!codec) {
         avformat_close_input(&fmtCtx);
-        wxGetApp().CallAfter([this]() {
-            UpdateStatus("Unsupported video codec.", true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail("Unsupported video codec.");
         return;
     }
 
     AVCodecContext* codecCtx = avcodec_alloc_context3(codec);
     if (!codecCtx) {
         avformat_close_input(&fmtCtx);
-        wxGetApp().CallAfter([this]() {
-            UpdateStatus("Could not allocate codec context.", true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail("Could not allocate codec context.");
         return;
     }
 
     if (avcodec_parameters_to_context(codecCtx, par) < 0) {
         avcodec_free_context(&codecCtx);
         avformat_close_input(&fmtCtx);
-        wxGetApp().CallAfter([this]() {
-            UpdateStatus("Could not copy codec parameters.", true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail("Could not copy codec parameters.");
         return;
     }
     codecCtx->thread_count = 0; // auto
@@ -656,16 +819,14 @@ void MainFrame::StreamThread() {
     if (avcodec_open2(codecCtx, codec, nullptr) < 0) {
         avcodec_free_context(&codecCtx);
         avformat_close_input(&fmtCtx);
-        wxGetApp().CallAfter([this]() {
-            UpdateStatus("Could not open codec.", true);
-            SetConnectedState(false);
-        });
-        m_running = false;
+        fail("Could not open codec.");
         return;
     }
 
-    wxGetApp().CallAfter([this, urlStr]() {
-        UpdateStatus(wxString::Format("Connected to %s", urlStr));
+    PostToUi([generation, urlStr](MainFrame& self) {
+        if (self.m_streamGeneration.load() != generation)
+            return;
+        self.UpdateStatus(wxString::Format("Connected to %s", urlStr));
     });
 #ifndef NDEBUG
     std::cout << "[FlashView] Connected to: " << urlStr << std::endl;
@@ -676,10 +837,21 @@ void MainFrame::StreamThread() {
     AVFrame*  frame   = av_frame_alloc();
     SwsContext* swsCtx = nullptr;
 
+    if (!packet || !frame) {
+        av_packet_free(&packet);
+        av_frame_free(&frame);
+        avcodec_free_context(&codecCtx);
+        avformat_close_input(&fmtCtx);
+        fail("Could not allocate decode buffers.");
+        return;
+    }
+
     int bufSize = 0;
     std::vector<uint8_t> buffer;
 
+#ifndef NDEBUG
     int decodedCount = 0;
+#endif
     while (m_running) {
         ret = av_read_frame(fmtCtx, packet);
         if (ret == AVERROR(EAGAIN)) { continue; }
@@ -697,37 +869,51 @@ void MainFrame::StreamThread() {
         while (avcodec_receive_frame(codecCtx, frame) == 0) {
             int w = frame->width;
             int h = frame->height;
+            if (w <= 0 || h <= 0)
+                continue;
 
             // Lazy-init sws
             swsCtx = sws_getCachedContext(swsCtx,
                 w, h, (AVPixelFormat)frame->format,
                 w, h, AV_PIX_FMT_RGB24,
                 SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (!swsCtx)
+                continue;
 
             int newBufSize = av_image_get_buffer_size(AV_PIX_FMT_RGB24, w, h, 1);
+            if (newBufSize <= 0)
+                continue;
+
             if (newBufSize != bufSize) {
-                buffer.resize(newBufSize);
+                try {
+                    buffer.resize(static_cast<size_t>(newBufSize));
+                } catch (const std::bad_alloc&) {
+                    m_running = false;
+                    break;
+                }
                 bufSize = newBufSize;
             }
 
             uint8_t* data[1]     = { buffer.data() };
             int      linesize[1] = { 3 * w };
-            sws_scale(swsCtx,
+            int scaled = sws_scale(swsCtx,
                       (const uint8_t* const*)frame->data, frame->linesize,
                       0, h, data, linesize);
+            if (scaled != h)
+                continue;
 
-            // Build wxImage from RGB buffer (copy data)
-            unsigned char* rgbCopy = (unsigned char*)malloc(newBufSize);
-            memcpy(rgbCopy, buffer.data(), newBufSize);
-            wxImage img(w, h, rgbCopy, false); // takes ownership
+            wxImage img(w, h);
+            if (!img.IsOk() || !img.GetData())
+                continue;
+            std::memcpy(img.GetData(), buffer.data(), static_cast<size_t>(newBufSize));
 
             {
                 std::lock_guard<std::mutex> lock(m_frameMutex);
                 m_pendingFrame = img;
             }
             m_hasNewFrame = true;
-            decodedCount++;
 #ifndef NDEBUG
+            decodedCount++;
             if ((decodedCount % 100) == 0)
                 std::cout << "[FlashView] Decoded " << decodedCount << " frames" << std::endl;
 #endif
@@ -742,10 +928,13 @@ void MainFrame::StreamThread() {
     avformat_close_input(&fmtCtx);
 
     m_running = false;
-    wxGetApp().CallAfter([this]() {
-        UpdateStatus("Stream ended or disconnected.");
-        m_frameTimer.Stop();
-        SetConnectedState(false);
-        m_fpsLabel->SetLabel("");
+    PostToUi([generation](MainFrame& self) {
+        if (self.m_streamGeneration.load() != generation)
+            return;
+        self.UpdateStatus("Stream ended or disconnected.");
+        self.m_frameTimer.Stop();
+        self.ClearPendingFrame();
+        self.SetConnectedState(false);
+        self.m_fpsLabel->SetLabel("");
     });
 }
