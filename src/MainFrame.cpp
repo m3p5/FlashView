@@ -849,7 +849,9 @@ void MainFrame::StreamThread(uint64_t generation) {
     int bufSize = 0;
     std::vector<uint8_t> buffer;
 
+#ifndef NDEBUG
     int decodedCount = 0;
+#endif
     while (m_running) {
         ret = av_read_frame(fmtCtx, packet);
         if (ret == AVERROR(EAGAIN)) { continue; }
@@ -910,8 +912,8 @@ void MainFrame::StreamThread(uint64_t generation) {
                 m_pendingFrame = img;
             }
             m_hasNewFrame = true;
-            decodedCount++;
 #ifndef NDEBUG
+            decodedCount++;
             if ((decodedCount % 100) == 0)
                 std::cout << "[FlashView] Decoded " << decodedCount << " frames" << std::endl;
 #endif
